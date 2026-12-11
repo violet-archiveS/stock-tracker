@@ -711,7 +711,7 @@ function buildChart() {
   // 크로스헤어 동기화 + 범례
   const onMove = (param) => {
     if (!param || !param.time) {
-      updateLegend(periodRows.length - 1);
+      updateLegend(curRows ? curRows.length - 1 : -1);
       return;
     }
     const t = typeof param.time === 'string' ? param.time
@@ -807,7 +807,7 @@ function applyPeriod(period) {
 
   chart.timeScale().fitContent();
   volChart.timeScale().fitContent();
-  updateLegend(periodRows.length - 1, true);
+  updateLegend(curRows.length - 1, true);
 }
 
 function updateLegend(idx, withRange) {
