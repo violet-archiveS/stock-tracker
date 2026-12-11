@@ -87,7 +87,8 @@
   .lg-date { font-weight: 700; color: #1a1a1a; }
   .lg-dim { color: #868e96; }
   #chartBox { display: none; }
-  .chart-canvas { width: 100%; height: 320px; }
+  .chart-canvas { width: 100%; height: 240px; }
+  .vol-canvas { width: 100%; height: 66px; margin-top: 2px; }
   .ma-toggles { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
   .ma-btn { font-size: 11px; font-weight: 600; padding: 4px 9px; border-radius: 12px; border: 1px solid #e9ecef; background: #fff; color: #868e96; cursor: pointer; font-family: inherit; display: inline-flex; align-items: center; gap: 4px; }
   .ma-btn.on { color: #1a1a1a; border-color: #dee2e6; background: #f8f9fa; }
@@ -98,7 +99,8 @@
   @media (max-width: 480px) {
     .metrics { grid-template-columns: repeat(2, 1fr); }
     .card-mid { grid-template-columns: repeat(2, 1fr); }
-    .chart-canvas { height: 280px; }
+    .chart-canvas { height: 205px; }
+    .vol-canvas { height: 56px; }
     .modal { padding-left: 14px; padding-right: 14px; }
     .change-big { font-size: 18px; }
   }
@@ -197,6 +199,7 @@
     <div id="chartLegend" class="chart-legend"></div>
     <div id="chartBox">
       <div id="chartEl" class="chart-canvas"></div>
+      <div id="volEl" class="vol-canvas"></div>
       <div class="ma-toggles" id="maToggles"></div>
       <div class="chart-note">일봉 · 이동평균선은 종가 기준 · 거래량은 하단 막대</div>
     </div>
@@ -463,6 +466,8 @@ const MA_DEFS = [
 const maVisible = { ma5: true, ma20: true, ma60: true, ma120: true };
 
 let chart = null;
+let volChart = null;
+let volSeries = null;
 let series = {};
 let curStock = null;
 let curRows = null;
@@ -490,14 +495,21 @@ function openStockModal() {
   document.getElementById('chartHead').innerHTML = '';
   document.getElementById('chartBox').style.display = 'none';
   document.getElementById('chartMsg').innerHTML = '카드에서 종목명을 누르거나, 위에 종목명·코드를 입력해 조회해.';
-  if (chart) { try { chart.remove(); } catch (e) {} chart = null; series = {}; }
+  destroyCharts();
   setTimeout(() => document.getElementById('stockInput').focus(), 250);
+}
+
+function destroyCharts() {
+  if (chart) { try { chart.remove(); } catch (e) {} chart = null; }
+  if (volChart) { try { volChart.remove(); } catch (e) {} volChart = null; }
+  series = {};
+  volSeries = null;
+  periodRows = [];
 }
 
 function closeModal() {
   document.getElementById('modalBackdrop').classList.remove('open');
-  if (chart) { try { chart.remove(); } catch (e) {} chart = null; }
-  series = {};
+  destroyCharts();
   curRows = null;
   curStock = null;
   reqToken++;   // 진행 중인 로드 무효화
@@ -617,37 +629,48 @@ async function showChart(code, name) {
   });
 }
 
-function addSeriesSafe(kindFn, ctorName, opts) {
-  if (typeof chart[kindFn] === 'function') return chart[kindFn](opts);
-  if (LightweightCharts[ctorName]) return chart.addSeries(LightweightCharts[ctorName], opts);
+function addSeriesSafe(target, kindFn, ctorName, opts) {
+  if (typeof target[kindFn] === 'function') return target[kindFn](opts);
+  if (LightweightCharts[ctorName]) return target.addSeries(LightweightCharts[ctorName], opts);
   throw new Error('series-api');
 }
 
-function buildChart() {
-  const el = document.getElementById('chartEl');
-  if (chart) { try { chart.remove(); } catch (e) {} chart = null; }
-  series = {};
-  const w = el.clientWidth || 320;
-  const h = el.clientHeight || 320;
-
-  chart = LightweightCharts.createChart(el, {
+function chartBaseOptions(w, h) {
+  return {
     width: w,
     height: h,
     layout: { background: { type: 'solid', color: '#ffffff' }, textColor: '#495057', fontSize: 11 },
     grid: { vertLines: { color: '#f1f3f5' }, horzLines: { color: '#f1f3f5' } },
-    rightPriceScale: { borderColor: '#e9ecef', scaleMargins: { top: 0.08, bottom: 0.3 } },
-    timeScale: { borderColor: '#e9ecef', rightOffset: 1.5, minBarSpacing: 0.6, fixLeftEdge: true },
     crosshair: {
       mode: LightweightCharts.CrosshairMode ? LightweightCharts.CrosshairMode.Normal : 0,
       vertLine: { color: '#adb5bd', width: 1, style: 2, labelBackgroundColor: '#1a1a1a' },
       horzLine: { color: '#adb5bd', width: 1, style: 2, labelBackgroundColor: '#1a1a1a' },
     },
-    localization: { locale: 'ko-KR', priceFormatter: p => p >= 1000 ? Math.round(p).toLocaleString('ko-KR') : p.toFixed(0) },
     handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: false },
     handleScale: { mouseWheel: true, pinch: true, axisPressedMouseMove: true },
-  });
+  };
+}
 
-  series.candle = addSeriesSafe('addCandlestickSeries', 'CandlestickSeries', {
+let rangeSyncing = false;
+let crossSyncing = false;
+
+function buildChart() {
+  const el = document.getElementById('chartEl');
+  const vel = document.getElementById('volEl');
+  if (chart) { try { chart.remove(); } catch (e) {} chart = null; }
+  if (volChart) { try { volChart.remove(); } catch (e) {} volChart = null; }
+  series = {};
+  volSeries = null;
+  const w = el.clientWidth || 320;
+
+  // 위: 캔들 + 이동평균 (가로 시간축은 아래 거래량 차트와 공유)
+  chart = LightweightCharts.createChart(el, Object.assign(chartBaseOptions(w, el.clientHeight || 240), {
+    rightPriceScale: { borderColor: '#e9ecef', scaleMargins: { top: 0.12, bottom: 0.06 } },
+    timeScale: { visible: false, borderVisible: false, rightOffset: 1.5, minBarSpacing: 0.6, fixLeftEdge: true },
+    localization: { locale: 'ko-KR', priceFormatter: p => p >= 1000 ? Math.round(p).toLocaleString('ko-KR') : p.toFixed(0) },
+  }));
+
+  series.candle = addSeriesSafe(chart, 'addCandlestickSeries', 'CandlestickSeries', {
     upColor: '#e03131', downColor: '#1971c2',
     borderUpColor: '#e03131', borderDownColor: '#1971c2',
     wickUpColor: '#e03131', wickDownColor: '#1971c2',
@@ -656,36 +679,70 @@ function buildChart() {
     lastValueVisible: true,
   });
 
-  series.volume = addSeriesSafe('addHistogramSeries', 'HistogramSeries', {
-    priceScaleId: '', // 오버레이 스케일: 가격축에 눈금을 그리지 않는다
-    priceFormat: { type: 'volume' },
-    priceLineVisible: false, lastValueVisible: false,
-  });
-  if (series.volume.priceScale) series.volume.priceScale().applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } });
-
   MA_DEFS.forEach(d => {
-    series[d.key] = addSeriesSafe('addLineSeries', 'LineSeries', {
+    series[d.key] = addSeriesSafe(chart, 'addLineSeries', 'LineSeries', {
       color: d.color, lineWidth: 1, priceLineVisible: false,
       lastValueVisible: false, crosshairMarkerVisible: false, visible: maVisible[d.key],
     });
   });
 
-  chart.subscribeCrosshairMove(param => {
-    if (!param || !param.time || !param.point) { updateLegend(periodRows.length - 1); return; }
+  // 아래: 거래량 막대 (자체 축 + 시간축)
+  volChart = LightweightCharts.createChart(vel, Object.assign(chartBaseOptions(w, vel.clientHeight || 66), {
+    layout: { background: { type: 'solid', color: '#ffffff' }, textColor: '#868e96', fontSize: 10 },
+    grid: { vertLines: { color: '#f1f3f5' }, horzLines: { visible: false } },
+    rightPriceScale: { borderColor: '#e9ecef', scaleMargins: { top: 0.2, bottom: 0 } },
+    timeScale: { borderColor: '#e9ecef', rightOffset: 1.5, minBarSpacing: 0.6, fixLeftEdge: true, fontSize: 10 },
+  }));
+  volSeries = addSeriesSafe(volChart, 'addHistogramSeries', 'HistogramSeries', {
+    priceFormat: { type: 'volume' },
+    priceLineVisible: false, lastValueVisible: false,
+  });
+
+  // 시간축 동기화 (스크롤·확대가 두 차트에 같이 적용)
+  const bind = (from, to) => from.timeScale().subscribeVisibleLogicalRangeChange(range => {
+    if (rangeSyncing || !range) return;
+    rangeSyncing = true;
+    try { to.timeScale().setVisibleLogicalRange(range); } catch (e) {}
+    rangeSyncing = false;
+  });
+  bind(chart, volChart);
+  bind(volChart, chart);
+
+  // 크로스헤어 동기화 + 범례
+  const onMove = (param) => {
+    if (!param || !param.time) {
+      updateLegend(periodRows.length - 1);
+      return;
+    }
     const t = typeof param.time === 'string' ? param.time
       : (param.time.year ? `${param.time.year}-${String(param.time.month).padStart(2, '0')}-${String(param.time.day).padStart(2, '0')}` : null);
-    if (t && rowIndex[t] !== undefined) updateLegend(rowIndex[t]);
-  });
+    if (!t || rowIndex[t] === undefined) return;
+    const idx = rowIndex[t];
+    updateLegend(idx);
+    if (crossSyncing) return;
+    crossSyncing = true;
+    try {
+      const r = curRows[idx];
+      chart.setCrosshairPosition(r[4], t, series.candle);
+      volChart.setCrosshairPosition(r[5], t, volSeries);
+    } catch (e) {}
+    crossSyncing = false;
+  };
+  chart.subscribeCrosshairMove(onMove);
+  volChart.subscribeCrosshairMove(onMove);
 
   renderMaToggles();
 
   if (!chartRO && window.ResizeObserver) {
-    chartRO = new ResizeObserver(() => {
-      if (!chart) return;
-      const box = document.getElementById('chartEl');
-      chart.applyOptions({ width: box.clientWidth, height: box.clientHeight });
-    });
+    const resize = () => {
+      const a = document.getElementById('chartEl');
+      const b = document.getElementById('volEl');
+      if (chart) chart.applyOptions({ width: a.clientWidth, height: a.clientHeight });
+      if (volChart) volChart.applyOptions({ width: b.clientWidth, height: b.clientHeight });
+    };
+    chartRO = new ResizeObserver(resize);
     chartRO.observe(el);
+    chartRO.observe(vel);
   }
 }
 
@@ -715,7 +772,7 @@ function periodCutoff(period, lastDate) {
 
 function applyPeriod(period) {
   curPeriod = period;
-  if (!chart || !series.candle || !curRows || !curRows.length) return;
+  if (!chart || !series.candle || !volChart || !volSeries || !curRows || !curRows.length) return;
 
   const lastDate = curRows[curRows.length - 1][0];
   const cutoff = periodCutoff(period, lastDate);
@@ -726,7 +783,7 @@ function applyPeriod(period) {
 
   series.candle.setData(periodRows.map(r => ({ time: r[0], open: r[1], high: r[2], low: r[3], close: r[4] })));
 
-  series.volume.setData(periodRows.map(r => ({
+  volSeries.setData(periodRows.map(r => ({
     time: r[0],
     value: r[5],
     color: r[4] >= r[1] ? 'rgba(224,49,49,0.32)' : 'rgba(25,113,194,0.30)',
@@ -749,6 +806,7 @@ function applyPeriod(period) {
   });
 
   chart.timeScale().fitContent();
+  volChart.timeScale().fitContent();
   updateLegend(periodRows.length - 1, true);
 }
 
